@@ -1,43 +1,193 @@
+<!DOCTYPE html>
 <html>
 
 <head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gandalf Sax Guy</title>
   <style>
-    body {
-      background-image: url(https://firebasestorage.googleapis.com/v0/b/fir-test-819f6.appspot.com/o/gnadalf.gif?alt=media&token=d6c532ac-0029-4343-8599-c05a54818149);
-      background-repeat: no-repeat;
-      background-attachment: fixed;
-      background-position: center;
-      background-size: cover;
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #000;
+    }
+
+    /* contain, not cover: everyone sees the whole picture on any screen */
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
     }
   </style>
 </head>
 
 <body>
-  <div id='container'></div>
-  <audio id="audio" src="https://firebasestorage.googleapis.com/v0/b/fir-test-819f6.appspot.com/o/music.mp3?alt=media&token=81e11418-906c-4adb-a1aa-43143174e77f"></audio>
+  <canvas id="screen" width="1180" height="488"></canvas>
 
   <script>
-    var HOST = location.origin.replace(/^http/, 'ws')
-    var ws = new WebSocket(HOST);
-    var el = document.getElementById('container');
+    // Frames of src/gnadalf.gif stacked vertically. A GIF cannot be seeked, so
+    // it would run at a different phase for everyone.
+    var FRAMES_URL = '/src/gandalf-frames.webp';
+    var FRAME_COUNT = 5;
+    var FRAME_MS = 100;
 
-    function play() {
-      var audio = document.getElementById("audio");
-      // audio.play();
-      if (audio.paused) {
-        audio.play();
-      } else {
-        audio.currentTime = 0
-      }
+    var MUSIC_URL = '/src/music.mp3';
+    var LOOP_S = 7.3; // 16 beats; the rest of the file is just the fade-out
+    var MAX_DRIFT_S = 0.025;
+
+    function mod(a, b) {
+      return ((a % b) + b) % b;
     }
 
-    // play();
+    // --- Shared clock ------------------------------------------------------
 
-    ws.onmessage = (event) => {
-      play();
-      console.log(event.data)
-      // document.write(event.data)
-    };
+    var KEEP_SAMPLES = 10;
+    var samples = [];
+    // The local clock is a good enough guess until the first answer arrives.
+    var clockOffset = Date.now() - performance.now();
+
+    function serverNow() {
+      return performance.now() + clockOffset;
+    }
+
+    function addSample(sent, now) {
+      var received = performance.now();
+      var rtt = received - sent;
+      var sample = { rtt: rtt, offset: now + rtt / 2 - received };
+
+      // A sample is off by at most rtt / 2. If two of them cannot both be true,
+      // one of the clocks jumped (e.g. the laptop slept): forget the old ones.
+      var clockJumped = samples.some(function (s) {
+        return Math.abs(s.offset - sample.offset) > (s.rtt + rtt) / 2 + 5;
+      });
+      if (clockJumped) samples = [];
+
+      samples = samples.concat(sample).slice(-KEEP_SAMPLES);
+      clockOffset = samples.reduce(function (best, s) {
+        return s.rtt < best.rtt ? s : best;
+      }).offset;
+    }
+
+    // --- Connection --------------------------------------------------------
+
+    var PING_MS = 10000;
+    var failedAttempts = 0;
+
+    function connect() {
+      var ws = new WebSocket(location.origin.replace(/^http/, 'ws'));
+      var pings = 0;
+      var lastAnswer;
+      var timer;
+
+      function ping() {
+        if (performance.now() - lastAnswer > 2.5 * PING_MS) {
+          ws.close(); // dead connection, the close event reconnects
+          return;
+        }
+        ws.send(JSON.stringify({ event: 'ping', sent: performance.now() }));
+        // A quick burst first, to get a precise clock right away.
+        timer = setTimeout(ping, ++pings < 5 ? 100 : PING_MS);
+      }
+
+      ws.addEventListener('open', function () {
+        lastAnswer = performance.now();
+        ping();
+      });
+
+      ws.addEventListener('message', function (event) {
+        var message = JSON.parse(event.data);
+        if (message.event !== 'time') return;
+        failedAttempts = 0;
+        lastAnswer = performance.now();
+        addSample(message.sent, message.now);
+        alignMusic();
+      });
+
+      // Picture and music carry on from the last known clock in the meantime.
+      ws.addEventListener('close', function () {
+        clearTimeout(timer);
+        var delay = Math.min(500 * Math.pow(2, failedAttempts++), 10000);
+        // Randomised, so a restarted server is not hit by everyone at once.
+        setTimeout(connect, delay * (0.5 + Math.random() / 2));
+      });
+    }
+
+    // --- Picture -----------------------------------------------------------
+
+    var canvas = document.getElementById('screen');
+    var canvasContext = canvas.getContext('2d');
+    var frames = new Image();
+    var shownFrame = -1;
+
+    function draw() {
+      var frame = mod(Math.floor(serverNow() / FRAME_MS), FRAME_COUNT);
+      if (frame !== shownFrame) {
+        canvasContext.drawImage(frames, 0, -frame * canvas.height);
+        shownFrame = frame;
+      }
+      requestAnimationFrame(draw);
+    }
+
+    frames.onload = draw;
+    frames.src = FRAMES_URL;
+
+    // --- Music -------------------------------------------------------------
+
+    var audio = new AudioContext();
+    var music = null;
+    var source = null;
+    var loopStartedAt = 0;
+
+    // Starts the music at the position everyone else is at, or moves it there
+    // if it drifted away.
+    function alignMusic() {
+      if (!music || audio.state !== 'running') return;
+
+      var latency = audio.outputLatency || audio.baseLatency || 0;
+      var position = mod(serverNow() / 1000 + latency, LOOP_S);
+
+      if (source) {
+        var drift = mod(audio.currentTime - loopStartedAt - position, LOOP_S);
+        if (Math.min(drift, LOOP_S - drift) < MAX_DRIFT_S) return;
+        source.stop();
+      }
+
+      source = audio.createBufferSource();
+      source.buffer = music;
+      source.loop = true;
+      source.loopEnd = LOOP_S;
+      source.connect(audio.destination);
+      source.start(0, position);
+      loopStartedAt = audio.currentTime - position;
+    }
+
+    fetch(MUSIC_URL)
+      .then(function (response) { return response.arrayBuffer(); })
+      .then(function (data) { return audio.decodeAudioData(data); })
+      .then(function (decoded) {
+        music = decoded;
+        alignMusic();
+      });
+
+    audio.addEventListener('statechange', alignMusic);
+    setInterval(alignMusic, 1000);
+
+    // Browsers that block autoplay only allow sound after the user touched the
+    // page. Any click, tap or key will do. The listeners stay, because phones
+    // also suspend the sound later on, e.g. during a call.
+    function unlockMusic() {
+      if (audio.state !== 'running') audio.resume();
+    }
+
+    ['pointerdown', 'pointerup', 'touchend', 'keydown'].forEach(function (type) {
+      window.addEventListener(type, unlockMusic);
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) unlockMusic();
+    });
+
+    connect();
   </script>
 </body>
 
