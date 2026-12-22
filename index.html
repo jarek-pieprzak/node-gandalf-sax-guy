@@ -42,75 +42,63 @@
 
     // --- Shared clock ------------------------------------------------------
 
-    var KEEP_SAMPLES = 10;
-    var samples = [];
-    // The local clock is a good enough guess until the first answer arrives.
-    var clockOffset = Date.now() - performance.now();
+    var SYNC_REQUESTS = 5;
+    var SYNC_MS = 10 * 60 * 1000;
+    var RETRY_MS = 10 * 1000;
+    var MAX_CLOCK_JUMP_MS = 100;
+    var syncTimer;
+
+    // Both clocks of this device tick together, unless it slept or somebody
+    // changed the time.
+    function localClockGap() {
+      return Date.now() - performance.now();
+    }
+
+    var lastClockGap = localClockGap();
+    // The local clock is a good enough guess until the server answers.
+    var clockOffset = lastClockGap;
 
     function serverNow() {
       return performance.now() + clockOffset;
     }
 
-    function addSample(sent, now) {
-      var received = performance.now();
-      var rtt = received - sent;
-      var sample = { rtt: rtt, offset: now + rtt / 2 - received };
-
-      // A sample is off by at most rtt / 2. If two of them cannot both be true,
-      // one of the clocks jumped (e.g. the laptop slept): forget the old ones.
-      var clockJumped = samples.some(function (s) {
-        return Math.abs(s.offset - sample.offset) > (s.rtt + rtt) / 2 + 5;
-      });
-      if (clockJumped) samples = [];
-
-      samples = samples.concat(sample).slice(-KEEP_SAMPLES);
-      clockOffset = samples.reduce(function (best, s) {
-        return s.rtt < best.rtt ? s : best;
-      }).offset;
-    }
-
-    // --- Connection --------------------------------------------------------
-
-    var PING_MS = 10000;
-    var failedAttempts = 0;
-
-    function connect() {
-      var ws = new WebSocket(location.origin.replace(/^http/, 'ws'));
-      var pings = 0;
-      var lastAnswer;
-      var timer;
-
-      function ping() {
-        if (performance.now() - lastAnswer > 2.5 * PING_MS) {
-          ws.close(); // dead connection, the close event reconnects
-          return;
+    // The answer was sent somewhere between the request and the response, so
+    // the fastest of a few requests gives the most precise clock.
+    async function syncClock() {
+      var best = null;
+      try {
+        for (var i = 0; i < SYNC_REQUESTS; i++) {
+          var sent = performance.now();
+          var response = await fetch('/time', {
+            cache: 'no-store',
+            signal: AbortSignal.timeout(5000)
+          });
+          var received = performance.now();
+          if (!response.ok) throw new Error('/time answered ' + response.status);
+          var now = (await response.json()).now;
+          var rtt = received - sent;
+          if (!best || rtt < best.rtt) {
+            best = { rtt: rtt, offset: now + rtt / 2 - received };
+          }
         }
-        ws.send(JSON.stringify({ event: 'ping', sent: performance.now() }));
-        // A quick burst first, to get a precise clock right away.
-        timer = setTimeout(ping, ++pings < 5 ? 100 : PING_MS);
+      } catch (err) {
+        console.warn('Clock sync failed, will retry.', err);
       }
 
-      ws.addEventListener('open', function () {
-        lastAnswer = performance.now();
-        ping();
-      });
-
-      ws.addEventListener('message', function (event) {
-        var message = JSON.parse(event.data);
-        if (message.event !== 'time') return;
-        failedAttempts = 0;
-        lastAnswer = performance.now();
-        addSample(message.sent, message.now);
+      if (best) {
+        clockOffset = best.offset;
         alignMusic();
-      });
+      }
+      clearTimeout(syncTimer);
+      syncTimer = setTimeout(syncClock, best ? SYNC_MS : RETRY_MS);
+    }
 
-      // Picture and music carry on from the last known clock in the meantime.
-      ws.addEventListener('close', function () {
-        clearTimeout(timer);
-        var delay = Math.min(500 * Math.pow(2, failedAttempts++), 10000);
-        // Randomised, so a restarted server is not hit by everyone at once.
-        setTimeout(connect, delay * (0.5 + Math.random() / 2));
-      });
+    function watchLocalClock() {
+      var gap = localClockGap();
+      if (Math.abs(gap - lastClockGap) > MAX_CLOCK_JUMP_MS) {
+        lastClockGap = gap;
+        syncClock();
+      }
     }
 
     // --- Picture -----------------------------------------------------------
@@ -171,7 +159,10 @@
       });
 
     audio.addEventListener('statechange', alignMusic);
-    setInterval(alignMusic, 1000);
+    setInterval(function () {
+      watchLocalClock();
+      alignMusic();
+    }, 1000);
 
     // Browsers that block autoplay only allow sound after the user touched the
     // page. Any click, tap or key will do. The listeners stay, because phones
@@ -187,7 +178,7 @@
       if (!document.hidden) unlockMusic();
     });
 
-    connect();
+    syncClock();
   </script>
 </body>
 
